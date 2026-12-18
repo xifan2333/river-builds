@@ -1,0 +1,100 @@
+name: River snapshots
+
+on:
+  schedule:
+    - cron: '17 21 * * *'
+  workflow_dispatch:
+    inputs:
+      publish:
+        description: Publish the snapshot as a GitHub prerelease
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: river-snapshot
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    outputs:
+      commit: ${{ steps.upstream.outputs.commit }}
+      version: ${{ steps.verify.outputs.version }}
+    steps:
+      - name: Resolve upstream main and skip published commits
+        id: upstream
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          commit=$(git ls-remote --exit-code https://codeberg.org/river/river.git refs/heads/main | cut -f1)
+          [[ $commit =~ ^[a-f0-9]{40}$ ]]
+          releases=$(gh api "repos/$GITHUB_REPOSITORY/releases?per_page=100")
+          if jq -e --arg suffix ".g${commit:0:12}" 'any(.[]; .draft == false and (.tag_name | endswith($suffix)))' <<<"$releases" >/dev/null; then
+            echo "Already published $commit"
+            exit 0
+          fi
+          echo "commit=$commit" >> "$GITHUB_OUTPUT"
+      - uses: actions/checkout@v4
+        if: steps.upstream.outputs.commit != ''
+        with:
+          persist-credentials: false
+      - name: Build and test on Arch Linux x86_64
+        if: steps.upstream.outputs.commit != ''
+        env:
+          RIVER_COMMIT: ${{ steps.upstream.outputs.commit }}
+        run: |
+          mkdir dist
+          docker run --rm -i -e RIVER_COMMIT -v "$PWD/build.sh:/build.sh:ro" -v "$PWD/dist:/out" archlinux:latest bash -eu <<'ARCH'
+          pacman -Syu --noconfirm --needed base-devel git zig scdoc wayland-protocols libevdev libinput libxkbcommon pixman wayland wlroots0.20 xorg-xwayland
+          useradd -m builder
+          chown builder:builder /out
+          runuser -u builder -- bash -eu <<'BUILD'
+          cd /home/builder
+          git clone --single-branch --branch main https://codeberg.org/river/river.git river
+          git -C river checkout --detach "$RIVER_COMMIT"
+          /build.sh river /out
+          BUILD
+          ARCH
+      - name: Verify artifacts
+        id: verify
+        if: steps.upstream.outputs.commit != ''
+        working-directory: dist
+        env:
+          RIVER_COMMIT: ${{ steps.upstream.outputs.commit }}
+        run: |
+          version=$(<VERSION)
+          [[ $(<COMMIT) == "$RIVER_COMMIT" && $version =~ ^[0-9]+\.[0-9]+\.[0-9]+(dev)?\.r[0-9]+\.g[a-f0-9]{12}$ ]]
+          sha256sum -c SHA256SUMS
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@v4
+        if: steps.verify.outputs.version != ''
+        with:
+          name: river-snapshot
+          path: dist/
+          if-no-files-found: error
+
+  publish:
+    needs: build
+    if: needs.build.outputs.version != '' && github.ref == 'refs/heads/main' && (github.event_name == 'schedule' || inputs.publish)
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: river-snapshot
+      - name: Publish the binary and corresponding source together
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.build.outputs.version }}
+          COMMIT: ${{ needs.build.outputs.commit }}
+        run: |
+          sha256sum -c SHA256SUMS
+          gh release create "v$VERSION" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
+            --prerelease --latest=false --title "River $VERSION · unofficial Arch Linux x86_64 build" \
+            --notes "Upstream commit https://codeberg.org/river/river/commit/$COMMIT. Download river-$VERSION-source.tar.zst below for the corresponding River source, Zig dependencies, licenses and build.sh. The automatic GitHub source archives contain only the build tooling." \
+            "river-$VERSION-source.tar.zst" "river-$VERSION-x86_64.tar.zst" SHA256SUMS
